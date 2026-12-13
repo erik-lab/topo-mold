@@ -1,34 +1,116 @@
 #!/usr/bin/env python3
-"""topomold.py - turn land elevation + sea-floor depth into a printable topo model or casting mold.
+"""topomold.py - turn land elevation + sea-floor depth into a printable topo piece or casting mold.
 
-Data: by default it downloads NOAA NCEI's merged bathymetry/topography mosaic
-(DEM_global_mosaic ImageServer) for a lat/lon box, as a GeoTIFF. It picks the best
-NOAA grid available at each spot (coastal DEMs / CUDEM near the US coast, ETOPO/GEBCO-class
-grids offshore). No account or API key needed. Values are metres, negative = below sea level.
-You can also pass your own GeoTIFF (GEBCO, CUDEM, USGS 3DEP, ...) with --dem.
+Sized for jewelry by default: a square piece 40 mm across (25-50 mm is the intended range),
+with the cast never thicker than 10 mm. The vertical is scaled to fill that depth, so
+flat places still show relief and mountainous ones are compressed to fit.
 
-Outputs (binary STL, millimetres):
-  positive  : the terrain itself on a flat base (a display piece, or a master for a silicone mold)
-  mold      : a negative tray you pour into; built mirror-imaged so the cast reads correctly
-              when you flip it over.
+Where:
+  --place "Anchorage, Alaska" --miles 30   a place name (or "lat, lon") and the width of the
+                                            square area in miles; the name is looked up on
+                                            OpenStreetMap (Nominatim)
+  --bbox WEST SOUTH EAST NORTH              a box in decimal degrees
+  --dem FILE                                your own GeoTIFF (GEBCO, CUDEM, USGS 3DEP, ...)
 
-Example (Anchorage):
-  python topomold.py --bbox -150.40 60.85 -149.10 61.45 --name anchorage \
-      --size-mm 150 --land-exag 2 --sea-exag 25 --mode both
+Data: for --place and --bbox it downloads NOAA NCEI's merged bathymetry/topography mosaic
+(DEM_global_mosaic ImageServer), which uses the best NOAA grid at each spot. No account or
+API key needed. Values are metres, negative = below sea level. Downloads are cached in
+dem_cache/ so repeat runs on the same area are instant.
 
-Needs: numpy, rasterio  (pip install numpy rasterio)
+Outputs (in output/, binary STL in millimetres, plus a shaded preview PNG):
+  positive  : the piece itself on a flat base (a master for a silicone mold, or a display piece)
+  mold      : a negative tray to pour into; mirror-imaged so the cast reads correctly when flipped
+
+Examples:
+  python topomold.py --place "Anchorage, Alaska" --miles 30
+  python topomold.py --place "Seattle" --miles 12 --size-mm 25 --max-depth-mm 6
+  python topomold.py --bbox -150.40 60.85 -149.10 61.45 --name anchorage --size-mm 50
+
+For a window instead of the command line: python topomold_gui.py
+
+Needs: numpy, rasterio  (pip install -r requirements.txt)
 """
-import argparse, math, os, struct, sys, urllib.parse, urllib.request
+import argparse, functools, json, math, os, re, struct, sys, urllib.parse, urllib.request, zlib
+from dataclasses import dataclass
 import numpy as np
 
 NCEI = ("https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/"
         "DEM_global_mosaic/ImageServer/exportImage")
+NOMINATIM = "https://nominatim.openstreetmap.org/search"
+USER_AGENT = "topomold/1.1 (topographic jewelry mold generator)"
+METRES_PER_MILE = 1609.344
+DOWNLOAD_PX = 1500          # long side of the downloaded elevation grid
 
+
+@dataclass
+class Settings:
+    size_mm: float = 40.0       # longest side of the piece (25-50 mm for jewelry)
+    max_depth_mm: float = 10.0  # the cast is never thicker than this
+    fit_depth: bool = True      # stretch or squash the relief to fill max_depth_mm exactly
+    base_mm: float = 1.5        # solid thickness under the lowest point
+    land_exag: float = 2.0      # relative vertical emphasis above sea level ...
+    sea_exag: float = 10.0      # ... and below it (only the ratio matters when fit_depth is on)
+    res_mm: float = 0.1         # mesh spacing; 0.1 suits resin printers, 0.2 is fine for FDM
+    wall_mm: float = 3.0        # mold rim width
+    floor_mm: float = 2.0       # mold floor under the deepest cavity
+    mode: str = "both"          # positive, mold or both
+
+    def check(self):
+        if not 1 <= self.size_mm <= 500:
+            raise ValueError("piece size must be between 1 and 500 mm")
+        if self.base_mm < 0 or self.max_depth_mm <= self.base_mm:
+            raise ValueError("max depth must be larger than the base thickness")
+        if self.res_mm <= 0 or self.res_mm > self.size_mm / 4:
+            raise ValueError("mesh spacing must be positive and much smaller than the piece")
+        if self.land_exag <= 0 or self.sea_exag <= 0:
+            raise ValueError("exaggerations must be positive")
+        if self.wall_mm <= 0 or self.floor_mm <= 0:
+            raise ValueError("mold wall and floor must be positive")
+        if self.mode not in ("positive", "mold", "both"):
+            raise ValueError("mode must be positive, mold or both")
+
+
+# ---------------------------------------------------------------- where
 
 def box_size_m(w, s, e, n):
     lat0 = math.radians((s + n) / 2)
     return (e - w) * 111320 * math.cos(lat0), (n - s) * 110540
 
+
+def bbox_from_center(lat, lon, miles):
+    """Square box `miles` across (east-west and north-south), centred on lat/lon."""
+    half = miles * METRES_PER_MILE / 2
+    dlat = half / 110540
+    dlon = half / (111320 * math.cos(math.radians(lat)))
+    return (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
+
+
+_LATLON = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*$")
+
+
+@functools.lru_cache(maxsize=64)
+def geocode(place):
+    """Return (lat, lon, label) for a place name; label is None when the text is already 'lat, lon'."""
+    m = _LATLON.match(place)
+    if m:
+        lat, lon = float(m[1]), float(m[2])
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return lat, lon, None
+    url = NOMINATIM + "?" + urllib.parse.urlencode(dict(q=place, format="jsonv2", limit=1))
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        hits = json.load(r)
+    if not hits:
+        raise LookupError(f"No place found for {place!r}. Try adding a state or country.")
+    h = hits[0]
+    return float(h["lat"]), float(h["lon"]), h.get("display_name", place)
+
+
+def slug(text):
+    return re.sub(r"[^A-Za-z0-9.]+", "_", text.split(",")[0]).strip("_.").lower() or "topo"
+
+
+# ---------------------------------------------------------------- elevation data
 
 def fetch_ncei(w, s, e, n, px_long, path):
     wm, hm = box_size_m(w, s, e, n)
@@ -40,9 +122,14 @@ def fetch_ncei(w, s, e, n, px_long, path):
              format="tiff", pixelType="F32", noData="", interpolation="RSP_BilinearInterpolation",
              f="image")
     url = NCEI + "?" + urllib.parse.urlencode(q)
-    print("Downloading", pw, "x", ph, "px from NOAA NCEI ...")
-    with urllib.request.urlopen(url, timeout=180) as r, open(path, "wb") as f:
-        f.write(r.read())
+    with urllib.request.urlopen(url, timeout=180) as r:
+        data = r.read()
+    if data[:4] not in (b"II*\x00", b"MM\x00*"):
+        raise RuntimeError("NOAA did not return elevation data: " + data[:300].decode("utf-8", "replace"))
+    tmp = path + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
     return path
 
 
@@ -62,9 +149,28 @@ def load_dem(path):
                 break
             p = np.pad(z, 1, mode="edge")
             nb = np.stack([p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]])
-            z[m] = np.nanmean(nb, axis=0)[m]
+            with np.errstate(all="ignore"):
+                z[m] = np.nanmean(nb, axis=0)[m]
         z[np.isnan(z)] = 0
     return z, (b.left, b.bottom, b.right, b.top)
+
+
+def get_elevation(bbox=None, dem=None, cache_dir="dem_cache", log=print):
+    """Elevation grid (metres, row 0 = north) and its bbox, from a GeoTIFF or a cached NOAA download."""
+    if dem:
+        return load_dem(dem)
+    w, s, e, n = bbox
+    if not (w < e and s < n):
+        raise ValueError("bounding box must be WEST SOUTH EAST NORTH with west < east and south < north")
+    os.makedirs(cache_dir, exist_ok=True)
+    tif = os.path.join(cache_dir, f"dem_{w:.5f}_{s:.5f}_{e:.5f}_{n:.5f}_{DOWNLOAD_PX}.tif")
+    if os.path.exists(tif):
+        log("Using cached elevation data.")
+    else:
+        log("Downloading elevation data from NOAA ...")
+        fetch_ncei(w, s, e, n, DOWNLOAD_PX, tif)
+    z, _ = load_dem(tif)
+    return z, (w, s, e, n)
 
 
 def resample(z, nx, ny):
@@ -78,6 +184,42 @@ def resample(z, nx, ny):
     return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
 
 
+# ---------------------------------------------------------------- heights
+
+def build_heights(z, bbox, s, log=print):
+    """Piece thickness (mm) at each mesh point, with the vertical fitted to s.max_depth_mm."""
+    wm, hm = box_size_m(*bbox)
+    mm_per_m = s.size_mm / max(wm, hm)
+    W, H = wm * mm_per_m, hm * mm_per_m
+    nx, ny = max(2, round(W / s.res_mm) + 1), max(2, round(H / s.res_mm) + 1)
+    zr = resample(z, nx, ny)
+    dx, dy = W / (nx - 1), H / (ny - 1)
+
+    h = np.where(zr >= 0, zr * mm_per_m * s.land_exag, zr * mm_per_m * s.sea_exag)
+    relief = float(h.max() - h.min())
+    room = s.max_depth_mm - s.base_mm
+    if relief < 1e-9:
+        k, how = 1.0, "flat area"
+    elif s.fit_depth:
+        k, how = room / relief, f"fitted to {s.max_depth_mm:g} mm"
+    elif relief > room:
+        k, how = room / relief, f"compressed to the {s.max_depth_mm:g} mm limit"
+    else:
+        k, how = 1.0, "as set"
+    T = (h - h.min()) * k + s.base_mm
+
+    info = dict(width_mm=W, height_mm=H, area_w_km=wm / 1000, area_h_km=hm / 1000,
+                m_per_mm=1 / mm_per_m, zmin=float(zr.min()), zmax=float(zr.max()),
+                land_x=s.land_exag * k, sea_x=s.sea_exag * k, depth_mm=float(T.max()))
+    log(f"Area {wm/1000:.1f} x {hm/1000:.1f} km ({wm/METRES_PER_MILE:.1f} x {hm/METRES_PER_MILE:.1f} mi)"
+        f" -> {W:.1f} x {H:.1f} mm piece, 1 mm = {1/mm_per_m:.0f} m")
+    log(f"Elevation {info['zmin']:.0f} .. {info['zmax']:.0f} m; vertical {how}: "
+        f"land x{info['land_x']:.1f}, sea x{info['sea_x']:.1f}; cast depth {info['depth_mm']:.1f} mm")
+    return T, dx, dy, info
+
+
+# ---------------------------------------------------------------- meshes
+
 def heightfield_solid(H, dx, dy, zbot):
     """Watertight solid: top surface H (ny x nx, row 0 = north), vertical sides, flat bottom at zbot."""
     ny, nx = H.shape
@@ -90,8 +232,7 @@ def heightfield_solid(H, dx, dy, zbot):
     tris.append(np.stack([a, c, b], -2).reshape(-1, 3, 3))   # top, normals up
     tris.append(np.stack([b, c, d], -2).reshape(-1, 3, 3))
     # boundary loop counter-clockwise seen from above
-    loop = np.concatenate([V[-1, :], V[::-1, -1][1:], V[0, ::-1][1:], V[:, 0][1:-1]])
-    top = loop
+    top = np.concatenate([V[-1, :], V[::-1, -1][1:], V[0, ::-1][1:], V[:, 0][1:-1]])
     bot = top.copy(); bot[:, 2] = zbot
     t0, t1 = top, np.roll(top, -1, 0)
     b0, b1 = bot, np.roll(bot, -1, 0)
@@ -117,58 +258,142 @@ def volume_cm3(T):
     return abs(np.einsum("ij,ij->i", T[:, 0], np.cross(T[:, 1], T[:, 2])).sum()) / 6 / 1000
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bbox", nargs=4, type=float, metavar=("WEST", "SOUTH", "EAST", "NORTH"))
-    ap.add_argument("--dem", help="use this GeoTIFF instead of downloading")
-    ap.add_argument("--name", default="topo")
-    ap.add_argument("--size-mm", type=float, default=150, help="longest side of the terrain area")
-    ap.add_argument("--res-mm", type=float, default=0.3, help="mesh spacing (0.2-0.4 is plenty for FDM)")
-    ap.add_argument("--land-exag", type=float, default=2.0, help="vertical exaggeration above sea level")
-    ap.add_argument("--sea-exag", type=float, default=10.0, help="vertical exaggeration below sea level")
-    ap.add_argument("--base-mm", type=float, default=3.0, help="solid thickness under the deepest point")
-    ap.add_argument("--wall-mm", type=float, default=5.0, help="mold rim width")
-    ap.add_argument("--floor-mm", type=float, default=3.0, help="mold floor under the deepest cavity")
-    ap.add_argument("--mode", choices=["positive", "mold", "both"], default="both")
-    a = ap.parse_args()
-
-    if a.dem:
-        z, (w, s, e, n) = load_dem(a.dem)
-    elif a.bbox:
-        w, s, e, n = a.bbox
-        tif = f"{a.name}_dem.tif"
-        if not os.path.exists(tif):
-            fetch_ncei(w, s, e, n, 1500, tif)
-        z, _ = load_dem(tif)
-    else:
-        sys.exit("give --bbox or --dem")
-
-    wm, hm = box_size_m(w, s, e, n)
-    mm_per_m = a.size_mm / max(wm, hm)
-    W, Hh = wm * mm_per_m, hm * mm_per_m
-    nx, ny = max(2, round(W / a.res_mm) + 1), max(2, round(Hh / a.res_mm) + 1)
-    z = resample(z, nx, ny)
-    dx, dy = W / (nx - 1), Hh / (ny - 1)
-    h = np.where(z >= 0, z * mm_per_m * a.land_exag, z * mm_per_m * a.sea_exag)
-    print(f"Area {wm/1000:.1f} x {hm/1000:.1f} km -> {W:.0f} x {Hh:.0f} mm, 1 mm = {1/mm_per_m:.0f} m")
-    print(f"Elevation {np.nanmin(z):.0f} .. {np.nanmax(z):.0f} m -> relief {h.min():.1f} .. {h.max():.1f} mm")
-
-    T = h - h.min() + a.base_mm                # cast/model thickness at each point
-    if a.mode in ("positive", "both"):
+def write_models(T, dx, dy, s, outdir, name, log=print):
+    os.makedirs(outdir, exist_ok=True)
+    paths = []
+    if s.mode in ("positive", "both"):
         tri = heightfield_solid(T, dx, dy, 0.0)
-        p = f"{a.name}_positive.stl"; write_stl(p, tri)
-        print(f"{p}: {len(tri):,} triangles, {T.max():.1f} mm tall, solid volume {volume_cm3(tri):.0f} cm3")
-    if a.mode in ("mold", "both"):
+        p = os.path.join(outdir, f"{name}_positive.stl"); write_stl(p, tri); paths.append(p)
+        log(f"{os.path.basename(p)}: {len(tri):,} triangles, {T.max():.1f} mm tall, "
+            f"volume {volume_cm3(tri):.2f} cm3")
+    if s.mode in ("mold", "both"):
         Tm = T[:, ::-1]                           # mirror so the flipped cast reads right
-        k = max(1, round(a.wall_mm / dx))
-        rim = a.floor_mm + T.max()
+        k = max(1, round(s.wall_mm / dx))
+        rim = s.floor_mm + T.max()
+        ny, nx = T.shape
         M = np.full((ny + 2 * k, nx + 2 * k), rim)
         M[k:-k, k:-k] = rim - Tm
         tri = heightfield_solid(M, dx, dy, 0.0)
-        p = f"{a.name}_mold.stl"; write_stl(p, tri)
+        p = os.path.join(outdir, f"{name}_mold.stl"); write_stl(p, tri); paths.append(p)
         cav = Tm.sum() * dx * dy / 1000
-        print(f"{p}: {len(tri):,} triangles, {rim:.1f} mm tall, mold volume {volume_cm3(tri):.0f} cm3, "
-              f"pour volume about {cav:.0f} cm3")
+        log(f"{os.path.basename(p)}: {len(tri):,} triangles, {rim:.1f} mm tall, "
+            f"pour volume about {cav:.2f} cm3")
+    return paths
+
+
+# ---------------------------------------------------------------- preview image
+
+def preview_rgb(z, bbox, max_px=360):
+    """Shaded-relief picture of the area (land green to brown to white, sea in blues)."""
+    wm, hm = box_size_m(*bbox)
+    if wm >= hm:
+        pw, ph = max_px, max(2, round(max_px * hm / wm))
+    else:
+        ph, pw = max_px, max(2, round(max_px * wm / hm))
+    zr = resample(z, pw, ph)
+    gy, gx = np.gradient(zr, hm / (ph - 1), wm / (pw - 1))
+    rng = max(float(zr.max() - zr.min()), 1.0)
+    zf = 2.0 * max(wm, hm) / rng * 0.05 + 1.0          # exaggerate shading for gentle areas
+    slope = np.arctan(zf * np.hypot(gx, gy))
+    aspect = np.arctan2(-gx, gy)
+    az, alt = math.radians(315), math.radians(45)
+    shade = np.sin(alt) * np.cos(slope) + np.cos(alt) * np.sin(slope) * np.cos(az - aspect)
+    shade = 0.35 + 0.65 * np.clip(shade, 0, 1)[..., None]
+
+    def ramp(t, stops):
+        t = np.clip(t, 0, 1)
+        xs = np.linspace(0, 1, len(stops))
+        return np.stack([np.interp(t, xs, [c[i] for c in stops]) for i in range(3)], -1)
+
+    land = ramp(zr / max(float(zr.max()), 1.0), [(70, 130, 70), (160, 140, 90), (245, 245, 245)])
+    sea = ramp(-zr / max(-float(zr.min()), 1.0), [(150, 200, 230), (20, 60, 130)])
+    rgb = np.where((zr >= 0)[..., None], land, sea) * shade
+    return np.clip(rgb, 0, 255).astype(np.uint8)
+
+
+def png_bytes(rgb):
+    h, w, _ = rgb.shape
+    raw = b"".join(b"\x00" + rgb[i].tobytes() for i in range(h))
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+# ---------------------------------------------------------------- the whole flow
+
+def resolve_area(place=None, miles=None, bbox=None, dem=None, log=print):
+    """Turn the user's 'where' into (bbox or None, dem or None, default name)."""
+    if dem:
+        return None, dem, slug(os.path.splitext(os.path.basename(dem))[0])
+    if place:
+        if not miles or miles <= 0:
+            raise ValueError("give the width of the area in miles")
+        lat, lon, label = geocode(place)
+        if label:
+            log(f"{place} -> {label} ({lat:.4f}, {lon:.4f})")
+            name = slug(place)
+        else:
+            name = f"topo_{abs(lat):.2f}{'N' if lat >= 0 else 'S'}_{abs(lon):.2f}{'E' if lon >= 0 else 'W'}"
+        b = bbox_from_center(lat, lon, miles)
+        log("Bounding box: " + " ".join(f"{v:.4f}" for v in b))
+        return b, None, name
+    if bbox:
+        return tuple(bbox), None, "topo"
+    raise ValueError("give a place, a bounding box or a GeoTIFF")
+
+
+def run(place=None, miles=None, bbox=None, dem=None, name=None, settings=None,
+        outdir="output", cache_dir="dem_cache", log=print):
+    s = settings or Settings()
+    s.check()
+    b, dem, default_name = resolve_area(place, miles, bbox, dem, log)
+    name = slug(name) if name else default_name
+    z, b = get_elevation(b, dem, cache_dir, log)
+    T, dx, dy, info = build_heights(z, b, s, log)
+    paths = write_models(T, dx, dy, s, outdir, name, log)
+    png = os.path.join(outdir, f"{name}_preview.png")
+    with open(png, "wb") as f:
+        f.write(png_bytes(preview_rgb(z, b)))
+    paths.append(png)
+    log("Saved in " + os.path.abspath(outdir))
+    return paths, info
+
+
+def main():
+    d = Settings()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    where = ap.add_argument_group("where (pick one)")
+    where.add_argument("--place", help='place name or "lat, lon", e.g. "Anchorage, Alaska"')
+    where.add_argument("--miles", type=float, default=20, help="width of the square area around --place (default 20)")
+    where.add_argument("--bbox", nargs=4, type=float, metavar=("WEST", "SOUTH", "EAST", "NORTH"))
+    where.add_argument("--dem", help="use this GeoTIFF instead of downloading")
+    ap.add_argument("--name", help="prefix for output files (default: from the place)")
+    ap.add_argument("--out", default="output", help="output folder (default output)")
+    ap.add_argument("--cache", default="dem_cache", help="download cache folder (default dem_cache)")
+    ap.add_argument("--size-mm", type=float, default=d.size_mm, help=f"longest side of the piece (default {d.size_mm:g})")
+    ap.add_argument("--max-depth-mm", type=float, default=d.max_depth_mm, help=f"cast never thicker than this (default {d.max_depth_mm:g})")
+    ap.add_argument("--no-fit", action="store_true", help="use the exaggerations as true scale, only compressing past max depth")
+    ap.add_argument("--base-mm", type=float, default=d.base_mm, help=f"thickness under the lowest point (default {d.base_mm:g})")
+    ap.add_argument("--land-exag", type=float, default=d.land_exag, help=f"vertical emphasis above sea level (default {d.land_exag:g})")
+    ap.add_argument("--sea-exag", type=float, default=d.sea_exag, help=f"vertical emphasis below sea level (default {d.sea_exag:g})")
+    ap.add_argument("--res-mm", type=float, default=d.res_mm, help=f"mesh spacing (default {d.res_mm:g})")
+    ap.add_argument("--wall-mm", type=float, default=d.wall_mm, help=f"mold rim width (default {d.wall_mm:g})")
+    ap.add_argument("--floor-mm", type=float, default=d.floor_mm, help=f"mold floor thickness (default {d.floor_mm:g})")
+    ap.add_argument("--mode", choices=["positive", "mold", "both"], default=d.mode)
+    a = ap.parse_args()
+
+    s = Settings(size_mm=a.size_mm, max_depth_mm=a.max_depth_mm, fit_depth=not a.no_fit,
+                 base_mm=a.base_mm, land_exag=a.land_exag, sea_exag=a.sea_exag, res_mm=a.res_mm,
+                 wall_mm=a.wall_mm, floor_mm=a.floor_mm, mode=a.mode)
+    if not (a.place or a.bbox or a.dem):
+        ap.error("give --place, --bbox or --dem")
+    try:
+        run(a.place, a.miles if a.place else None, a.bbox, a.dem, a.name, s, a.out, a.cache)
+    except (ValueError, LookupError, RuntimeError, OSError) as ex:
+        sys.exit(f"Error: {ex}")
 
 
 if __name__ == "__main__":
