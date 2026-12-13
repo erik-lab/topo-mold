@@ -2,7 +2,7 @@
 
 Turns land elevation and sea-floor depth into 3D-printable topographic pieces and casting molds, sized for jewelry.
 
-Give it a place and how many miles across, and it makes a square piece 25–50 mm wide whose cast is never thicker than 10 mm.
+Give it a place and how many miles across, and it makes a rectangular, round or oval piece 25–50 mm across whose cast is never thicker than 10 mm.
 
 The default **stylized** look is made for clear-resin water. The land is smoothed into soft, abstract relief with a smooth coastline. The water is a set of flat terraces stepping down from the waterline, 3 steps of 1.5 mm by default. Specks, pinholes and slivers too small to cast are merged away. The **realistic** style keeps the true terrain instead, with land and sea floor scaled to fill the depth.
 
@@ -23,7 +23,7 @@ python topomold_gui.py
 ```
 
 1. Under **Where**, type a place (for example `Anchorage, Alaska`, or coordinates such as `61.22, -149.89`) and how many miles across the area should be. You can switch to a bounding box or your own GeoTIFF instead.
-2. Set the piece size and maximum cast depth on the **Piece** tab, and the look on the **Style** tab.
+2. Set the shape, size and maximum cast depth on the **Piece** tab, and the look on the **Style** tab. Settings that have no effect with your current choices are greyed out.
 3. Click **Preview** to see a shaded picture of the finished piece, the scale, and how deep the cast will be.
 4. Click **Make STL files**, then **Open folder** to find them.
 
@@ -38,7 +38,11 @@ python topomold.py --place "Seattle" --miles 12 --size-mm 25 --max-depth-mm 6
 ```
 
 ```bash
-python topomold.py --place "Monterey, California" --miles 25 --steps-follow shore --water-steps 4 --step-mm 1
+python topomold.py --place "Monterey, California" --miles 25 --shape round --steps-follow shore --water-steps 4 --step-mm 1
+```
+
+```bash
+python topomold.py --place "Puget Sound" --miles 30 --shape oval --aspect 0.7 --size-mm 50
 ```
 
 ```bash
@@ -57,6 +61,21 @@ With the defaults that is 1.5 mm base + 3 × 1.5 mm steps = waterline at 6 mm, l
 
 Lakes above sea level count as land: only the sea is stepped.
 
+## Shapes
+
+- **rectangle:** the whole area. Square around a place unless you change **Width ÷ height**.
+- **round:** a circle whose diameter is the size. Around a place the area is square. With a box or GeoTIFF, the middle square of it is used.
+- **oval:** an ellipse filling the area. Around a place, **Width ÷ height** sets its proportions: 1.5 is wider than tall, 0.7 is taller than wide.
+
+The edge of round and oval pieces is smooth, not stair-stepped. The mold follows the same outline with an even rim. Smoothing uses the terrain just beyond the edge. Water steps, land fitting and speck cleanup only count what is inside the outline.
+
+## What the emphasis values do
+
+| Style | Fit land relief on (default) | Fit off |
+| --- | --- | --- |
+| Stylized | Neither has an effect: land fills the space above the waterline and water is flat steps | Land emphasis is true vertical exaggeration, capped at the space above the waterline. Sea-floor emphasis has no effect |
+| Realistic | Only their ratio matters: land 2 and sea 10 draw the sea floor 5× more exaggerated than the land, then everything is scaled to fill the max depth | Both are true vertical exaggerations, squashed only if the cast would be too deep |
+
 ## Output
 
 Files go in `output/`, named after the place:
@@ -74,7 +93,9 @@ Downloaded elevation data is kept in `dem_cache/`, so trying different settings 
 | Place, Miles across | `--place`, `--miles` | 20 mi | Place name or `lat, lon`, and the width of the square area |
 | Box | `--bbox W S E N` | | Area in decimal degrees |
 | GeoTIFF | `--dem FILE` | | Use your own elevation file |
-| Size | `--size-mm` | 40 | Longest side of the piece |
+| Shape | `--shape` | rectangle | `rectangle`, `round` or `oval` |
+| Width ÷ height | `--aspect` | 1 | Proportions of the area around a place, for oval and rectangle pieces |
+| Size | `--size-mm` | 40 | Longest side of the piece, or its diameter if round |
 | Max cast depth | `--max-depth-mm` | 10 | The cast is never thicker than this |
 | Fit land relief to max depth | `--no-fit` turns it off | on | On: relief is stretched or squashed to fill the max depth. Off: land emphasis (and sea-floor emphasis, in realistic style) is used as true vertical exaggeration, and only compressed if the cast would be too deep |
 | Base under lowest point | `--base-mm` | 1.5 | Solid thickness under the lowest point |

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """topomold.py - turn land elevation + sea-floor depth into a printable topo piece or casting mold.
 
-Sized for jewelry by default: a square piece 40 mm across (25-50 mm is the intended range),
-with the cast never thicker than 10 mm.
+Sized for jewelry by default: a piece 40 mm across (25-50 mm is the intended range), with the
+cast never thicker than 10 mm. --shape makes it a rectangle (default), round or oval; the edge of
+round and oval pieces is smooth, and the mold follows the same outline.
 
 Styles:
   stylized (default)  smooth, abstract land over water drawn as flat terraces that step down
@@ -51,7 +52,9 @@ DOWNLOAD_PX = 1500          # long side of the downloaded elevation grid
 
 @dataclass
 class Settings:
-    size_mm: float = 40.0       # longest side of the piece (25-50 mm for jewelry)
+    size_mm: float = 40.0       # longest side of the piece (25-50 mm for jewelry); the diameter if round
+    shape: str = "rectangle"    # rectangle, round or oval
+    aspect: float = 1.0         # width / height of the area around a place (oval and rectangle)
     max_depth_mm: float = 10.0  # the cast is never thicker than this
     fit_depth: bool = True      # stretch or squash the relief to fill max_depth_mm exactly
     base_mm: float = 1.5        # solid thickness under the lowest point
@@ -83,6 +86,10 @@ class Settings:
             raise ValueError("mold wall and floor must be positive")
         if self.mode not in ("positive", "mold", "both"):
             raise ValueError("mode must be positive, mold or both")
+        if self.shape not in ("rectangle", "round", "oval"):
+            raise ValueError("shape must be rectangle, round or oval")
+        if not 0.2 <= self.aspect <= 5:
+            raise ValueError("width / height must be between 0.2 and 5")
         if self.style not in ("stylized", "realistic"):
             raise ValueError("style must be stylized or realistic")
         if self.style == "stylized":
@@ -108,11 +115,12 @@ def box_size_m(w, s, e, n):
     return (e - w) * 111320 * math.cos(lat0), (n - s) * 110540
 
 
-def bbox_from_center(lat, lon, miles):
-    """Square box `miles` across (east-west and north-south), centred on lat/lon."""
-    half = miles * METRES_PER_MILE / 2
-    dlat = half / 110540
-    dlon = half / (111320 * math.cos(math.radians(lat)))
+def bbox_from_center(lat, lon, miles, aspect=1.0):
+    """Box `miles` wide (east-west) and miles / aspect tall (north-south), centred on lat/lon."""
+    half_w = miles * METRES_PER_MILE / 2
+    half_h = half_w / aspect
+    dlat = half_h / 110540
+    dlon = half_w / (111320 * math.cos(math.radians(lat)))
     return (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
 
 
@@ -237,8 +245,10 @@ def blur(a, sigma_px):
     return out
 
 
-def merge_small_regions(lab, min_px):
-    """Relabel connected patches smaller than min_px cells with the label that surrounds them most."""
+def merge_small_regions(lab, min_px, fixed=-1):
+    """Relabel connected patches smaller than min_px cells with the label that surrounds them most.
+
+    Cells labelled `fixed` (outside the piece) are left alone and never absorb a patch."""
     ny, nx = lab.shape
     flat = lab.ravel().copy()
     seen = np.zeros(flat.size, bool)
@@ -248,6 +258,8 @@ def merge_small_regions(lab, min_px):
             continue
         val = flat[start]
         seen[start] = True
+        if val == fixed:
+            continue
         comp, stack, border = [start], [start], {}
         while stack:
             i = stack.pop()
@@ -260,7 +272,7 @@ def merge_small_regions(lab, min_px):
                         seen[j] = True
                         stack.append(j)
                         comp.append(j)
-                else:
+                elif flat[j] != fixed:
                     border[flat[j]] = border.get(flat[j], 0) + 1
         if len(comp) < min_px and border:
             flat[comp] = max(border, key=border.get)
@@ -273,18 +285,24 @@ def build_heights(z, bbox, s, log=print):
 
     Returns T, dx, dy, info; info["water"] marks the water area for previews."""
     wm, hm = box_size_m(*bbox)
+    if s.shape == "round" and abs(wm - hm) > 1e-6 * max(wm, hm):
+        z = crop_center_square(z, wm, hm)               # a round piece uses the middle square of the area
+        log("Round piece: using the centred square of the area.")
+        wm = hm = min(wm, hm)
     mm_per_m = s.size_mm / max(wm, hm)
     W, H = wm * mm_per_m, hm * mm_per_m
     nx, ny = max(2, round(W / s.res_mm) + 1), max(2, round(H / s.res_mm) + 1)
     zr = resample(z, nx, ny)
     dx, dy = W / (nx - 1), H / (ny - 1)
+    inside = inside_mask(s.shape, nx, ny)
     log(f"Area {wm/1000:.1f} x {hm/1000:.1f} km ({wm/METRES_PER_MILE:.1f} x {hm/METRES_PER_MILE:.1f} mi)"
-        f" -> {W:.1f} x {H:.1f} mm piece, 1 mm = {1/mm_per_m:.0f} m")
+        f" -> {W:.1f} x {H:.1f} mm {s.shape} piece, 1 mm = {1/mm_per_m:.0f} m")
     if s.style == "stylized":
-        return _stylized(zr, dx, dy, mm_per_m, s, log)
+        return _stylized(zr, dx, dy, mm_per_m, inside, s, log)
 
     h = np.where(zr >= 0, zr * mm_per_m * s.land_exag, zr * mm_per_m * s.sea_exag)
-    relief = float(h.max() - h.min())
+    hmin = float(h[inside].min())
+    relief = float(h[inside].max()) - hmin
     room = s.max_depth_mm - s.base_mm
     if relief < 1e-9:
         k, how = 1.0, "flat area"
@@ -294,16 +312,17 @@ def build_heights(z, bbox, s, log=print):
         k, how = room / relief, f"compressed to the {s.max_depth_mm:g} mm limit"
     else:
         k, how = 1.0, "as set"
-    T = (h - h.min()) * k + s.base_mm
+    T = np.maximum((h - hmin) * k + s.base_mm, s.base_mm)   # outside the outline may dip lower
 
-    info = dict(m_per_mm=1 / mm_per_m, zmin=float(zr.min()), zmax=float(zr.max()),
-                land_x=s.land_exag * k, sea_x=s.sea_exag * k, depth_mm=float(T.max()), water=zr < 0)
+    info = dict(m_per_mm=1 / mm_per_m, zmin=float(zr[inside].min()), zmax=float(zr[inside].max()),
+                land_x=s.land_exag * k, sea_x=s.sea_exag * k, depth_mm=float(T[inside].max()),
+                water=zr < 0, inside=inside)
     log(f"Elevation {info['zmin']:.0f} .. {info['zmax']:.0f} m; vertical {how}: "
         f"land x{info['land_x']:.1f}, sea x{info['sea_x']:.1f}; cast depth {info['depth_mm']:.1f} mm")
     return T, dx, dy, info
 
 
-def _stylized(zr, dx, dy, mm_per_m, s, log):
+def _stylized(zr, dx, dy, mm_per_m, inside, s, log):
     """Smooth abstract land on top of flat water terraces that step down from the waterline."""
     cell = (dx + dy) / 2
     land = blur((zr >= 0).astype(np.float64), s.coast_smooth_mm / cell) >= 0.5
@@ -311,10 +330,10 @@ def _stylized(zr, dx, dy, mm_per_m, s, log):
     zl = blur(np.maximum(zr, 0), s.smooth_mm / cell)
     zl = np.where(land, np.maximum(zl, 0), 0.0)
 
-    n = int(s.water_steps) if water.any() else 0
+    n = int(s.water_steps) if (water & inside).any() else 0
     sea = s.base_mm + n * s.step_mm                    # waterline height on the piece
     room = s.max_depth_mm - sea                         # what is left for the land
-    top = float(zl.max())
+    top = float(zl[inside].max())
     if top <= 0:
         k, how = 0.0, "no land above sea level"
     elif s.fit_depth:
@@ -333,17 +352,20 @@ def _stylized(zr, dx, dy, mm_per_m, s, log):
             d = blur(np.maximum(-zr, 0), s.smooth_mm / cell)
             near = blur(land.astype(np.float64), 3 / cell)   # breaks ties on a flat sea floor
             f = d / max(float(d.max()), 1e-9) - 0.05 * near
-        cuts = np.quantile(f[water], [i / n for i in range(1, n)])   # equal area per step
+        cuts = np.quantile(f[water & inside], [i / n for i in range(1, n)])   # equal area per step
         lab[water] = 1 + np.searchsorted(cuts, f[water], side="right")
 
     merged = 0
     if s.min_feature_mm > 0:                            # no specks, pinholes or slivers too small to cast
-        lab, merged = merge_small_regions(lab, math.pi / 4 * (s.min_feature_mm / cell) ** 2)
+        cut = np.where(inside, lab, -1)                 # only what is inside the outline counts
+        cut, merged = merge_small_regions(cut, math.pi / 4 * (s.min_feature_mm / cell) ** 2)
+        lab = np.where(inside, cut, lab)
     water = lab > 0
-    T = np.where(water, sea - lab * s.step_mm, sea + zl * k)
+    T = np.minimum(np.where(water, sea - lab * s.step_mm, sea + zl * k), s.max_depth_mm)
 
-    info = dict(m_per_mm=1 / mm_per_m, zmin=float(zr.min()), zmax=float(zr.max()),
-                land_x=k / mm_per_m if k else 0.0, depth_mm=float(T.max()), water=water)
+    info = dict(m_per_mm=1 / mm_per_m, zmin=float(zr[inside].min()), zmax=float(zr[inside].max()),
+                land_x=k / mm_per_m if k else 0.0, depth_mm=float(T[inside].max()), water=water,
+                inside=inside)
     log(f"Elevation {info['zmin']:.0f} .. {info['zmax']:.0f} m. Stylized: land smoothed {s.smooth_mm:g} mm, "
         f"coast {s.coast_smooth_mm:g} mm, land relief {how} (x{info['land_x']:.1f}); "
         f"{merged} patch{'es' if merged != 1 else ''} under {s.min_feature_mm:g} mm merged away")
@@ -355,29 +377,117 @@ def _stylized(zr, dx, dy, mm_per_m, s, log):
     return T, dx, dy, info
 
 
+# ---------------------------------------------------------------- outline
+
+def crop_center_square(z, wm, hm):
+    """Middle square of an elevation grid covering wm x hm metres."""
+    ny, nx = z.shape
+    if wm > hm:
+        keep = nx * hm / wm
+        i0 = int(round((nx - keep) / 2))
+        return z[:, i0:i0 + max(2, int(round(keep)))]
+    keep = ny * wm / hm
+    j0 = int(round((ny - keep) / 2))
+    return z[j0:j0 + max(2, int(round(keep))), :]
+
+
+def inside_mask(shape, nx, ny):
+    """Grid cells inside the piece outline (the ellipse fills the grid's bounding box)."""
+    if shape == "rectangle":
+        return np.ones((ny, nx), bool)
+    u = np.linspace(-1, 1, nx)[None, :]
+    v = np.linspace(-1, 1, ny)[:, None]
+    return u ** 2 + v ** 2 <= 1 + 1e-9
+
+
+def outline_grid(shape, W, H, res):
+    """Mesh points (X, Y) for a W x H piece, row 0 = north, whose outer ring lies exactly on the outline.
+
+    Round and oval pieces bend a square grid into the ellipse (an elliptical grid mapping), so the
+    edge is smooth instead of stair-stepped."""
+    if shape == "rectangle":
+        nx, ny = max(2, round(W / res) + 1), max(2, round(H / res) + 1)
+        u, v = np.meshgrid(np.linspace(-1, 1, nx), np.linspace(1, -1, ny))
+    else:
+        # the bent grid is stretched up to about 1.25x near the middle of each side; compensate
+        nx, ny = max(3, round(1.25 * W / res) + 1), max(3, round(1.25 * H / res) + 1)
+        uu, vv = np.meshgrid(np.linspace(-1, 1, nx), np.linspace(1, -1, ny))
+        u = uu * np.sqrt(1 - vv ** 2 / 2)
+        v = vv * np.sqrt(1 - uu ** 2 / 2)
+    return (u + 1) * W / 2, (v + 1) * H / 2
+
+
+def sample_grid(T, dx, dy, X, Y):
+    """Bilinear sample of the height grid T (row 0 = north) at piece coordinates X, Y."""
+    ny, nx = T.shape
+    c = np.clip(X / dx, 0, nx - 1)
+    r = np.clip((dy * (ny - 1) - Y) / dy, 0, ny - 1)
+    c0 = np.minimum(np.floor(c).astype(int), nx - 2); r0 = np.minimum(np.floor(r).astype(int), ny - 2)
+    fc = c - c0; fr = r - r0
+    return ((T[r0, c0] * (1 - fc) + T[r0, c0 + 1] * fc) * (1 - fr)
+            + (T[r0 + 1, c0] * (1 - fc) + T[r0 + 1, c0 + 1] * fc) * fr)
+
+
+def offset_outline(shape, loop, W, H, wall):
+    """Points `wall` mm outside the outline, one per point of `loop` (an N x 3 ring on the outline)."""
+    a, b = W / 2, H / 2
+    px, py = loop[:, 0] - a, loop[:, 1] - b
+    out = loop.copy()
+    if shape == "rectangle":
+        eps = 1e-6 * max(a, b)
+        out[:, 0] = np.where(np.abs(px) >= a - eps, np.sign(px) * (a + wall), px) + a
+        out[:, 1] = np.where(np.abs(py) >= b - eps, np.sign(py) * (b + wall), py) + b
+    else:
+        ang = np.arctan2(py / b, px / a)
+        out[:, 0] = a + (a + wall) * np.cos(ang)
+        out[:, 1] = b + (b + wall) * np.sin(ang)
+    return out
+
+
 # ---------------------------------------------------------------- meshes
 
-def heightfield_solid(H, dx, dy, zbot):
-    """Watertight solid: top surface H (ny x nx, row 0 = north), vertical sides, flat bottom at zbot."""
-    ny, nx = H.shape
-    xs = np.arange(nx) * dx
-    ys = (ny - 1 - np.arange(ny)) * dy           # north at top (+y)
-    X, Y = np.meshgrid(xs, ys)
-    V = np.stack([X, Y, H], -1)
-    tris = []
+def _top(V):
     a = V[:-1, :-1]; b = V[:-1, 1:]; c = V[1:, :-1]; d = V[1:, 1:]
-    tris.append(np.stack([a, c, b], -2).reshape(-1, 3, 3))   # top, normals up
-    tris.append(np.stack([b, c, d], -2).reshape(-1, 3, 3))
-    # boundary loop counter-clockwise seen from above
-    top = np.concatenate([V[-1, :], V[::-1, -1][1:], V[0, ::-1][1:], V[:, 0][1:-1]])
-    bot = top.copy(); bot[:, 2] = zbot
-    t0, t1 = top, np.roll(top, -1, 0)
-    b0, b1 = bot, np.roll(bot, -1, 0)
-    tris.append(np.stack([b0, b1, t1], 1)); tris.append(np.stack([b0, t1, t0], 1))  # walls
-    ctr = np.array([xs[-1] / 2, ys[0] / 2, zbot])
-    C = np.broadcast_to(ctr, b0.shape)
-    tris.append(np.stack([C, b1, b0], 1))                     # bottom fan, normals down
-    return np.concatenate(tris)
+    return [np.stack([a, c, b], -2).reshape(-1, 3, 3), np.stack([b, c, d], -2).reshape(-1, 3, 3)]
+
+
+def _ring(V):
+    """Outer ring of a grid of points, counter-clockwise seen from above."""
+    return np.concatenate([V[-1, :], V[::-1, -1][1:], V[0, ::-1][1:], V[:, 0][1:-1]])
+
+
+def _wall(low, high, outward=True):
+    l1, h1 = np.roll(low, -1, 0), np.roll(high, -1, 0)
+    if outward:
+        return [np.stack([low, l1, h1], 1), np.stack([low, h1, high], 1)]
+    return [np.stack([low, h1, l1], 1), np.stack([low, high, h1], 1)]
+
+
+def _fan(loop, center, up):
+    C = np.broadcast_to(center, loop.shape)
+    l1 = np.roll(loop, -1, 0)
+    return [np.stack([C, loop, l1], 1) if up else np.stack([C, l1, loop], 1)]
+
+
+def piece_solid(X, Y, Z, W, H):
+    """Watertight piece: top surface Z on the mesh points, vertical sides, flat back at z = 0."""
+    V = np.stack([X, Y, Z], -1)
+    top = _ring(V)
+    bot = top.copy(); bot[:, 2] = 0
+    return np.concatenate(_top(V) + _wall(bot, top) + _fan(bot, np.array([W / 2, H / 2, 0.0]), up=False))
+
+
+def mold_solid(X, Y, Zc, rim, shape, W, H, wall):
+    """Watertight mold: cavity floor Zc, cavity wall up to the rim, a flat rim `wall` wide, outer sides, flat bottom."""
+    V = np.stack([X, Y, Zc], -1)
+    inner_low = _ring(V)
+    inner_top = inner_low.copy(); inner_top[:, 2] = rim
+    outer_top = offset_outline(shape, inner_top, W, H, wall)
+    outer_bot = outer_top.copy(); outer_bot[:, 2] = 0
+    i1, o1 = np.roll(inner_top, -1, 0), np.roll(outer_top, -1, 0)
+    rim_band = [np.stack([inner_top, outer_top, o1], 1), np.stack([inner_top, o1, i1], 1)]
+    return np.concatenate(_top(V) + _wall(inner_low, inner_top, outward=False) + rim_band
+                          + _wall(outer_bot, outer_top) + _fan(outer_bot, np.array([W / 2, H / 2, 0.0]), up=False))
 
 
 def write_stl(path, T):
@@ -397,31 +507,32 @@ def volume_cm3(T):
 
 def write_models(T, dx, dy, s, outdir, name, log=print):
     os.makedirs(outdir, exist_ok=True)
+    ny, nx = T.shape
+    W, H = dx * (nx - 1), dy * (ny - 1)
+    X, Y = outline_grid(s.shape, W, H, s.res_mm)
     paths = []
     if s.mode in ("positive", "both"):
-        tri = heightfield_solid(T, dx, dy, 0.0)
+        Z = sample_grid(T, dx, dy, X, Y)
+        tri = piece_solid(X, Y, Z, W, H)
         p = os.path.join(outdir, f"{name}_positive.stl"); write_stl(p, tri); paths.append(p)
-        log(f"{os.path.basename(p)}: {len(tri):,} triangles, {T.max():.1f} mm tall, "
+        log(f"{os.path.basename(p)}: {len(tri):,} triangles, {W:.1f} x {H:.1f} x {Z.max():.1f} mm, "
             f"volume {volume_cm3(tri):.2f} cm3")
     if s.mode in ("mold", "both"):
         Tm = T[:, ::-1]                           # mirror so the flipped cast reads right
-        k = max(1, round(s.wall_mm / dx))
-        rim = s.floor_mm + T.max()
-        ny, nx = T.shape
-        M = np.full((ny + 2 * k, nx + 2 * k), rim)
-        M[k:-k, k:-k] = rim - Tm
-        tri = heightfield_solid(M, dx, dy, 0.0)
+        Zm = sample_grid(Tm, dx, dy, X, Y)
+        rim = s.floor_mm + float(Zm.max())
+        tri = mold_solid(X, Y, rim - Zm, rim, s.shape, W, H, s.wall_mm)
         p = os.path.join(outdir, f"{name}_mold.stl"); write_stl(p, tri); paths.append(p)
-        cav = Tm.sum() * dx * dy / 1000
-        log(f"{os.path.basename(p)}: {len(tri):,} triangles, {rim:.1f} mm tall, "
-            f"pour volume about {cav:.2f} cm3")
+        log(f"{os.path.basename(p)}: {len(tri):,} triangles, {W + 2 * s.wall_mm:.1f} x {H + 2 * s.wall_mm:.1f}"
+            f" x {rim:.1f} mm, pour volume about {volume_cm3(piece_solid(X, Y, Zm, W, H)):.2f} cm3")
     return paths
 
 
 # ---------------------------------------------------------------- preview image
 
-def preview_rgb(T, water, dx, dy, max_px=360):
+def preview_rgb(T, dx, dy, info, max_px=360):
     """Shaded picture of the finished piece, seen from above: sand-coloured land, water in blues."""
+    water, inside = info["water"], info["inside"]
     ny, nx = T.shape
     W, H = dx * (nx - 1), dy * (ny - 1)
     if W >= H:
@@ -430,6 +541,7 @@ def preview_rgb(T, water, dx, dy, max_px=360):
         ph, pw = max_px, max(2, round(max_px * W / H))
     t = resample(T, pw, ph)
     wet = resample(water.astype(np.float64), pw, ph) >= 0.5
+    ins = resample(inside.astype(np.float64), pw, ph) >= 0.5
     gy, gx = np.gradient(t, H / (ph - 1), W / (pw - 1))
     slope = np.arctan(2.0 * np.hypot(gx, gy))           # doubled so gentle relief still reads
     aspect = np.arctan2(-gx, gy)
@@ -446,9 +558,10 @@ def preview_rgb(T, water, dx, dy, max_px=360):
         lo, hi = (float(v[m].min()), float(v[m].max())) if m.any() else (0.0, 1.0)
         return (v - lo) / max(hi - lo, 1e-9)
 
-    land = ramp(norm(t, ~wet), [(232, 214, 172), (205, 180, 130), (170, 145, 105)])
-    sea = ramp(1 - norm(t, wet), [(175, 228, 232), (90, 185, 205), (30, 115, 160)])
+    land = ramp(norm(t, ~wet & ins), [(232, 214, 172), (205, 180, 130), (170, 145, 105)])
+    sea = ramp(1 - norm(t, wet & ins), [(175, 228, 232), (90, 185, 205), (30, 115, 160)])
     rgb = np.where(wet[..., None], sea, land) * shade
+    rgb = np.where(ins[..., None], rgb, 245.0)          # outside the outline: plain background
     return np.clip(rgb, 0, 255).astype(np.uint8)
 
 
@@ -465,7 +578,7 @@ def png_bytes(rgb):
 
 # ---------------------------------------------------------------- the whole flow
 
-def resolve_area(place=None, miles=None, bbox=None, dem=None, log=print):
+def resolve_area(place=None, miles=None, bbox=None, dem=None, log=print, aspect=1.0):
     """Turn the user's 'where' into (bbox or None, dem or None, default name)."""
     if dem:
         return None, dem, slug(os.path.splitext(os.path.basename(dem))[0])
@@ -478,7 +591,7 @@ def resolve_area(place=None, miles=None, bbox=None, dem=None, log=print):
             name = slug(place)
         else:
             name = f"topo_{abs(lat):.2f}{'N' if lat >= 0 else 'S'}_{abs(lon):.2f}{'E' if lon >= 0 else 'W'}"
-        b = bbox_from_center(lat, lon, miles)
+        b = bbox_from_center(lat, lon, miles, aspect)
         log("Bounding box: " + " ".join(f"{v:.4f}" for v in b))
         return b, None, name
     if bbox:
@@ -486,18 +599,23 @@ def resolve_area(place=None, miles=None, bbox=None, dem=None, log=print):
     raise ValueError("give a place, a bounding box or a GeoTIFF")
 
 
+def area_aspect(s):
+    """Width / height of the area to fetch around a place, for these settings."""
+    return 1.0 if s.shape == "round" else s.aspect
+
+
 def run(place=None, miles=None, bbox=None, dem=None, name=None, settings=None,
         outdir="output", cache_dir="dem_cache", log=print):
     s = settings or Settings()
     s.check()
-    b, dem, default_name = resolve_area(place, miles, bbox, dem, log)
+    b, dem, default_name = resolve_area(place, miles, bbox, dem, log, area_aspect(s))
     name = slug(name) if name else default_name
     z, b = get_elevation(b, dem, cache_dir, log)
     T, dx, dy, info = build_heights(z, b, s, log)
     paths = write_models(T, dx, dy, s, outdir, name, log)
     png = os.path.join(outdir, f"{name}_preview.png")
     with open(png, "wb") as f:
-        f.write(png_bytes(preview_rgb(T, info["water"], dx, dy)))
+        f.write(png_bytes(preview_rgb(T, dx, dy, info)))
     paths.append(png)
     log("Saved in " + os.path.abspath(outdir))
     return paths, info
@@ -514,7 +632,10 @@ def main():
     ap.add_argument("--name", help="prefix for output files (default: from the place)")
     ap.add_argument("--out", default="output", help="output folder (default output)")
     ap.add_argument("--cache", default="dem_cache", help="download cache folder (default dem_cache)")
-    ap.add_argument("--size-mm", type=float, default=d.size_mm, help=f"longest side of the piece (default {d.size_mm:g})")
+    ap.add_argument("--size-mm", type=float, default=d.size_mm, help=f"longest side of the piece, or its diameter if round (default {d.size_mm:g})")
+    ap.add_argument("--shape", choices=["rectangle", "round", "oval"], default=d.shape, help=f"outline of the piece (default {d.shape})")
+    ap.add_argument("--aspect", type=float, default=d.aspect,
+                    help="width / height of the area around --place, for oval and rectangle pieces (default 1; 1.5 = wider than tall)")
     ap.add_argument("--max-depth-mm", type=float, default=d.max_depth_mm, help=f"cast never thicker than this (default {d.max_depth_mm:g})")
     ap.add_argument("--no-fit", action="store_true", help="use the exaggerations as true scale, only compressing past max depth")
     ap.add_argument("--base-mm", type=float, default=d.base_mm, help=f"thickness under the lowest point (default {d.base_mm:g})")
@@ -537,7 +658,7 @@ def main():
                     help=f"merge away islands, ponds and terrace patches narrower than this; 0 keeps all (default {d.min_feature_mm:g})")
     a = ap.parse_args()
 
-    s = Settings(size_mm=a.size_mm, max_depth_mm=a.max_depth_mm, fit_depth=not a.no_fit,
+    s = Settings(size_mm=a.size_mm, shape=a.shape, aspect=a.aspect, max_depth_mm=a.max_depth_mm, fit_depth=not a.no_fit,
                  base_mm=a.base_mm, land_exag=a.land_exag, sea_exag=a.sea_exag, res_mm=a.res_mm,
                  wall_mm=a.wall_mm, floor_mm=a.floor_mm, mode=a.mode, style=a.style,
                  smooth_mm=a.smooth_mm, coast_smooth_mm=a.coast_smooth_mm, water_steps=a.water_steps,

@@ -32,6 +32,8 @@ class App(tk.Tk):
             west=tk.StringVar(), south=tk.StringVar(), east=tk.StringVar(), north=tk.StringVar(),
             dem=tk.StringVar(), name=tk.StringVar(),
             size_mm=tk.StringVar(value=f"{d.size_mm:g}"),
+            shape=tk.StringVar(value=d.shape),
+            aspect=tk.StringVar(value=f"{d.aspect:g}"),
             max_depth_mm=tk.StringVar(value=f"{d.max_depth_mm:g}"),
             fit_depth=tk.BooleanVar(value=d.fit_depth),
             base_mm=tk.StringVar(value=f"{d.base_mm:g}"),
@@ -50,7 +52,10 @@ class App(tk.Tk):
             min_feature_mm=tk.StringVar(value=f"{d.min_feature_mm:g}"),
             outdir=tk.StringVar(value=os.path.join(HERE, "output")),
         )
+        self.entries = {}
         self._build()
+        for key in ("shape", "style", "fit_depth"):
+            self.v[key].trace_add("write", lambda *_: self._refresh())
         self._where_changed()
         self.after(100, self._poll)
 
@@ -109,18 +114,23 @@ class App(tk.Tk):
         def rows(parent, items, start=0):
             for r, (key, lab) in enumerate(items, start=start):
                 ttk.Label(parent, text=lab).grid(row=r, column=0, sticky="w")
-                ttk.Entry(parent, textvariable=v[key], width=8).grid(row=r, column=1, sticky="w", pady=1)
+                e = ttk.Entry(parent, textvariable=v[key], width=8)
+                e.grid(row=r, column=1, sticky="w", pady=1)
+                self.entries[key] = e
             return start + len(items)
 
         def choice(parent, r, key, lab, values):
             ttk.Label(parent, text=lab).grid(row=r, column=0, sticky="w")
-            ttk.Combobox(parent, textvariable=v[key], values=values, width=9,
-                         state="readonly").grid(row=r, column=1, sticky="w", pady=1)
+            cb = ttk.Combobox(parent, textvariable=v[key], values=values, width=9, state="readonly")
+            cb.grid(row=r, column=1, sticky="w", pady=1)
+            self.entries[key] = cb
 
         pf = tab("Piece")
-        r = rows(pf, [("size_mm", "Size (mm, longest side)"), ("max_depth_mm", "Max cast depth (mm)"),
+        choice(pf, 0, "shape", "Shape", ["rectangle", "round", "oval"])
+        r = rows(pf, [("aspect", "Width ÷ height (place)"),
+                      ("size_mm", "Size (mm, longest side)"), ("max_depth_mm", "Max cast depth (mm)"),
                       ("base_mm", "Base under lowest point (mm)"), ("land_exag", "Land emphasis"),
-                      ("sea_exag", "Sea-floor emphasis (realistic)")])
+                      ("sea_exag", "Sea-floor emphasis")], start=1)
         ttk.Checkbutton(pf, text="Fit land relief to max depth", variable=v["fit_depth"]).grid(
             row=r, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
@@ -130,8 +140,6 @@ class App(tk.Tk):
                       ("water_steps", "Water steps (2 or more)"), ("step_mm", "Step height (mm)")], start=1)
         choice(sf, r, "steps_follow", "Steps follow", ["depth", "shore"])
         rows(sf, [("min_feature_mm", "Smallest feature (mm)")], start=r + 1)
-        ttk.Label(sf, text="Smoothing, steps and smallest feature\napply to the stylized style.",
-                  foreground="gray").grid(row=r + 2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         of = tab("Mold & files")
         choice(of, 0, "mode", "Make", ["both", "positive", "mold"])
@@ -169,6 +177,25 @@ class App(tk.Tk):
         for key, widgets in self.where_rows.items():
             for w in widgets:
                 w.configure(state="normal" if key == self.v["where"].get() else "disabled")
+        self._refresh()
+
+    def _refresh(self):
+        """Grey out settings that have no effect with the current choices."""
+        v = self.v
+        stylized = v["style"].get() == "stylized"
+        on = {
+            "aspect": v["shape"].get() != "round" and v["where"].get() == "place",
+            "land_exag": not (stylized and v["fit_depth"].get()),
+            "sea_exag": not stylized,
+        }
+        for key in ("smooth_mm", "coast_smooth_mm", "water_steps", "step_mm", "steps_follow", "min_feature_mm"):
+            on[key] = stylized
+        for key, enabled in on.items():
+            w = self.entries[key]
+            if isinstance(w, ttk.Combobox):
+                w.configure(state="readonly" if enabled else "disabled")
+            else:
+                w.configure(state="normal" if enabled else "disabled")
 
     def _pick_dem(self):
         p = filedialog.askopenfilename(filetypes=[("GeoTIFF", "*.tif *.tiff"), ("All files", "*.*")])
@@ -190,7 +217,8 @@ class App(tk.Tk):
     def _form(self):
         v = self.v
         s = tm.Settings(
-            size_mm=self._num("size_mm", "Size"), max_depth_mm=self._num("max_depth_mm", "Max cast depth"),
+            size_mm=self._num("size_mm", "Size"), shape=v["shape"].get(), aspect=self._num("aspect", "Width ÷ height"),
+            max_depth_mm=self._num("max_depth_mm", "Max cast depth"),
             fit_depth=v["fit_depth"].get(), base_mm=self._num("base_mm", "Base"),
             land_exag=self._num("land_exag", "Land emphasis"), sea_exag=self._num("sea_exag", "Sea-floor emphasis"),
             res_mm=self._num("res_mm", "Mesh spacing"), wall_mm=self._num("wall_mm", "Mold wall"),
@@ -232,10 +260,10 @@ class App(tk.Tk):
             subprocess.Popen(["xdg-open", d])
 
     def _do_preview(self, s, area, log):
-        b, dem, _ = tm.resolve_area(**area, log=log)
+        b, dem, _ = tm.resolve_area(**area, log=log, aspect=tm.area_aspect(s))
         z, b = tm.get_elevation(b, dem, os.path.join(HERE, "dem_cache"), log)
         T, dx, dy, info = tm.build_heights(z, b, s, log)
-        self.q.put(("image", tm.png_bytes(tm.preview_rgb(T, info["water"], dx, dy))))
+        self.q.put(("image", tm.png_bytes(tm.preview_rgb(T, dx, dy, info))))
 
     def _do_make(self, s, area, log):
         paths, _ = tm.run(**area, name=self.v["name"].get().strip() or None, settings=s,
