@@ -2,8 +2,14 @@
 """topomold.py - turn land elevation + sea-floor depth into a printable topo piece or casting mold.
 
 Sized for jewelry by default: a square piece 40 mm across (25-50 mm is the intended range),
-with the cast never thicker than 10 mm. The vertical is scaled to fill that depth, so
-flat places still show relief and mountainous ones are compressed to fit.
+with the cast never thicker than 10 mm.
+
+Styles:
+  stylized (default)  smooth, abstract land over water drawn as flat terraces that step down
+                      from the waterline (3 steps of 1.5 mm by default), for clear resin water.
+                      The land relief is scaled to fill what depth is left; specks, pinholes and
+                      slivers smaller than --min-feature-mm are merged away.
+  realistic           true terrain, land and sea floor scaled to fill the max depth.
 
 Where:
   --place "Anchorage, Alaska" --miles 30   a place name (or "lat, lon") and the width of the
@@ -24,6 +30,7 @@ Outputs (in output/, binary STL in millimetres, plus a shaded preview PNG):
 Examples:
   python topomold.py --place "Anchorage, Alaska" --miles 30
   python topomold.py --place "Seattle" --miles 12 --size-mm 25 --max-depth-mm 6
+  python topomold.py --place "Monterey, California" --miles 25 --steps-follow shore --water-steps 4 --step-mm 1
   python topomold.py --bbox -150.40 60.85 -149.10 61.45 --name anchorage --size-mm 50
 
 For a window instead of the command line: python topomold_gui.py
@@ -54,6 +61,14 @@ class Settings:
     wall_mm: float = 3.0        # mold rim width
     floor_mm: float = 2.0       # mold floor under the deepest cavity
     mode: str = "both"          # positive, mold or both
+    # stylized look (the default): smooth abstract land, water as flat terraces
+    style: str = "stylized"     # stylized or realistic
+    smooth_mm: float = 1.2      # how much land (and sea floor) detail is smoothed away, in mm on the piece
+    coast_smooth_mm: float = 0.6  # how much the coastline is smoothed, in mm on the piece
+    water_steps: int = 3        # terraces below the waterline (at least 2)
+    step_mm: float = 1.5        # height of each terrace
+    steps_follow: str = "depth"  # depth: terraces follow the real sea floor; shore: bands parallel to the coast
+    min_feature_mm: float = 1.5  # islands, ponds and terrace patches narrower than this are merged away
 
     def check(self):
         if not 1 <= self.size_mm <= 500:
@@ -68,6 +83,22 @@ class Settings:
             raise ValueError("mold wall and floor must be positive")
         if self.mode not in ("positive", "mold", "both"):
             raise ValueError("mode must be positive, mold or both")
+        if self.style not in ("stylized", "realistic"):
+            raise ValueError("style must be stylized or realistic")
+        if self.style == "stylized":
+            if int(self.water_steps) != self.water_steps or self.water_steps < 2:
+                raise ValueError("use at least 2 water steps")
+            if not 0.2 <= self.step_mm <= 5:
+                raise ValueError("step height must be between 0.2 and 5 mm")
+            if self.smooth_mm < 0 or self.coast_smooth_mm < 0:
+                raise ValueError("smoothing can't be negative")
+            if self.min_feature_mm < 0:
+                raise ValueError("smallest feature can't be negative")
+            if self.steps_follow not in ("depth", "shore"):
+                raise ValueError("steps must follow depth or shore")
+            if self.base_mm + self.water_steps * self.step_mm >= self.max_depth_mm:
+                raise ValueError(f"no room left for land: base {self.base_mm:g} mm + {self.water_steps:g} steps"
+                                 f" x {self.step_mm:g} mm already reaches the {self.max_depth_mm:g} mm max depth")
 
 
 # ---------------------------------------------------------------- where
@@ -186,14 +217,71 @@ def resample(z, nx, ny):
 
 # ---------------------------------------------------------------- heights
 
+def blur(a, sigma_px):
+    """Gaussian blur (separable, mirrored edges); sigma in grid cells."""
+    if sigma_px < 0.3:
+        return a.astype(np.float64)
+    r = max(1, int(3 * sigma_px + 0.5))
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma_px) ** 2)
+    k /= k.sum()
+    out = a.astype(np.float64)
+    for axis in (0, 1):
+        n = out.shape[axis]
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r, r)
+        p = np.pad(out, pad, mode="symmetric")
+        acc = np.zeros_like(out)
+        for i, w in enumerate(k):
+            acc += w * (p[i:i + n] if axis == 0 else p[:, i:i + n])
+        out = acc
+    return out
+
+
+def merge_small_regions(lab, min_px):
+    """Relabel connected patches smaller than min_px cells with the label that surrounds them most."""
+    ny, nx = lab.shape
+    flat = lab.ravel().copy()
+    seen = np.zeros(flat.size, bool)
+    merged = 0
+    for start in range(flat.size):
+        if seen[start]:
+            continue
+        val = flat[start]
+        seen[start] = True
+        comp, stack, border = [start], [start], {}
+        while stack:
+            i = stack.pop()
+            r, c = divmod(i, nx)
+            for j, ok in ((i - nx, r > 0), (i + nx, r < ny - 1), (i - 1, c > 0), (i + 1, c < nx - 1)):
+                if not ok:
+                    continue
+                if flat[j] == val:
+                    if not seen[j]:
+                        seen[j] = True
+                        stack.append(j)
+                        comp.append(j)
+                else:
+                    border[flat[j]] = border.get(flat[j], 0) + 1
+        if len(comp) < min_px and border:
+            flat[comp] = max(border, key=border.get)
+            merged += 1
+    return flat.reshape(ny, nx), merged
+
+
 def build_heights(z, bbox, s, log=print):
-    """Piece thickness (mm) at each mesh point, with the vertical fitted to s.max_depth_mm."""
+    """Piece thickness (mm) at each mesh point, never deeper than s.max_depth_mm.
+
+    Returns T, dx, dy, info; info["water"] marks the water area for previews."""
     wm, hm = box_size_m(*bbox)
     mm_per_m = s.size_mm / max(wm, hm)
     W, H = wm * mm_per_m, hm * mm_per_m
     nx, ny = max(2, round(W / s.res_mm) + 1), max(2, round(H / s.res_mm) + 1)
     zr = resample(z, nx, ny)
     dx, dy = W / (nx - 1), H / (ny - 1)
+    log(f"Area {wm/1000:.1f} x {hm/1000:.1f} km ({wm/METRES_PER_MILE:.1f} x {hm/METRES_PER_MILE:.1f} mi)"
+        f" -> {W:.1f} x {H:.1f} mm piece, 1 mm = {1/mm_per_m:.0f} m")
+    if s.style == "stylized":
+        return _stylized(zr, dx, dy, mm_per_m, s, log)
 
     h = np.where(zr >= 0, zr * mm_per_m * s.land_exag, zr * mm_per_m * s.sea_exag)
     relief = float(h.max() - h.min())
@@ -208,13 +296,62 @@ def build_heights(z, bbox, s, log=print):
         k, how = 1.0, "as set"
     T = (h - h.min()) * k + s.base_mm
 
-    info = dict(width_mm=W, height_mm=H, area_w_km=wm / 1000, area_h_km=hm / 1000,
-                m_per_mm=1 / mm_per_m, zmin=float(zr.min()), zmax=float(zr.max()),
-                land_x=s.land_exag * k, sea_x=s.sea_exag * k, depth_mm=float(T.max()))
-    log(f"Area {wm/1000:.1f} x {hm/1000:.1f} km ({wm/METRES_PER_MILE:.1f} x {hm/METRES_PER_MILE:.1f} mi)"
-        f" -> {W:.1f} x {H:.1f} mm piece, 1 mm = {1/mm_per_m:.0f} m")
+    info = dict(m_per_mm=1 / mm_per_m, zmin=float(zr.min()), zmax=float(zr.max()),
+                land_x=s.land_exag * k, sea_x=s.sea_exag * k, depth_mm=float(T.max()), water=zr < 0)
     log(f"Elevation {info['zmin']:.0f} .. {info['zmax']:.0f} m; vertical {how}: "
         f"land x{info['land_x']:.1f}, sea x{info['sea_x']:.1f}; cast depth {info['depth_mm']:.1f} mm")
+    return T, dx, dy, info
+
+
+def _stylized(zr, dx, dy, mm_per_m, s, log):
+    """Smooth abstract land on top of flat water terraces that step down from the waterline."""
+    cell = (dx + dy) / 2
+    land = blur((zr >= 0).astype(np.float64), s.coast_smooth_mm / cell) >= 0.5
+    water = ~land
+    zl = blur(np.maximum(zr, 0), s.smooth_mm / cell)
+    zl = np.where(land, np.maximum(zl, 0), 0.0)
+
+    n = int(s.water_steps) if water.any() else 0
+    sea = s.base_mm + n * s.step_mm                    # waterline height on the piece
+    room = s.max_depth_mm - sea                         # what is left for the land
+    top = float(zl.max())
+    if top <= 0:
+        k, how = 0.0, "no land above sea level"
+    elif s.fit_depth:
+        k, how = room / top, f"fitted to {s.max_depth_mm:g} mm"
+    elif top * mm_per_m * s.land_exag > room:
+        k, how = room / top, f"compressed to the {s.max_depth_mm:g} mm limit"
+    else:
+        k, how = mm_per_m * s.land_exag, "as set"
+    lab = np.zeros(zr.shape, np.int16)                  # 0 = land, 1..n = water step
+
+    if n:
+        if s.steps_follow == "shore" and land.any():
+            # farther from land = deeper; a wide blur of the land mask gives smooth bands along the coast
+            f = -blur(land.astype(np.float64), max(dx * (zr.shape[1] - 1), dy * (zr.shape[0] - 1)) / 8 / cell)
+        else:
+            d = blur(np.maximum(-zr, 0), s.smooth_mm / cell)
+            near = blur(land.astype(np.float64), 3 / cell)   # breaks ties on a flat sea floor
+            f = d / max(float(d.max()), 1e-9) - 0.05 * near
+        cuts = np.quantile(f[water], [i / n for i in range(1, n)])   # equal area per step
+        lab[water] = 1 + np.searchsorted(cuts, f[water], side="right")
+
+    merged = 0
+    if s.min_feature_mm > 0:                            # no specks, pinholes or slivers too small to cast
+        lab, merged = merge_small_regions(lab, math.pi / 4 * (s.min_feature_mm / cell) ** 2)
+    water = lab > 0
+    T = np.where(water, sea - lab * s.step_mm, sea + zl * k)
+
+    info = dict(m_per_mm=1 / mm_per_m, zmin=float(zr.min()), zmax=float(zr.max()),
+                land_x=k / mm_per_m if k else 0.0, depth_mm=float(T.max()), water=water)
+    log(f"Elevation {info['zmin']:.0f} .. {info['zmax']:.0f} m. Stylized: land smoothed {s.smooth_mm:g} mm, "
+        f"coast {s.coast_smooth_mm:g} mm, land relief {how} (x{info['land_x']:.1f}); "
+        f"{merged} patch{'es' if merged != 1 else ''} under {s.min_feature_mm:g} mm merged away")
+    if n:
+        log(f"Water: {n} steps of {s.step_mm:g} mm following the {'shore' if s.steps_follow == 'shore' else 'sea floor'},"
+            f" waterline {sea:.1f} mm above the back; cast depth {info['depth_mm']:.1f} mm")
+    else:
+        log(f"No water in this area; cast depth {info['depth_mm']:.1f} mm")
     return T, dx, dy, info
 
 
@@ -283,31 +420,35 @@ def write_models(T, dx, dy, s, outdir, name, log=print):
 
 # ---------------------------------------------------------------- preview image
 
-def preview_rgb(z, bbox, max_px=360):
-    """Shaded-relief picture of the area (land green to brown to white, sea in blues)."""
-    wm, hm = box_size_m(*bbox)
-    if wm >= hm:
-        pw, ph = max_px, max(2, round(max_px * hm / wm))
+def preview_rgb(T, water, dx, dy, max_px=360):
+    """Shaded picture of the finished piece, seen from above: sand-coloured land, water in blues."""
+    ny, nx = T.shape
+    W, H = dx * (nx - 1), dy * (ny - 1)
+    if W >= H:
+        pw, ph = max_px, max(2, round(max_px * H / W))
     else:
-        ph, pw = max_px, max(2, round(max_px * wm / hm))
-    zr = resample(z, pw, ph)
-    gy, gx = np.gradient(zr, hm / (ph - 1), wm / (pw - 1))
-    rng = max(float(zr.max() - zr.min()), 1.0)
-    zf = 2.0 * max(wm, hm) / rng * 0.05 + 1.0          # exaggerate shading for gentle areas
-    slope = np.arctan(zf * np.hypot(gx, gy))
+        ph, pw = max_px, max(2, round(max_px * W / H))
+    t = resample(T, pw, ph)
+    wet = resample(water.astype(np.float64), pw, ph) >= 0.5
+    gy, gx = np.gradient(t, H / (ph - 1), W / (pw - 1))
+    slope = np.arctan(2.0 * np.hypot(gx, gy))           # doubled so gentle relief still reads
     aspect = np.arctan2(-gx, gy)
     az, alt = math.radians(315), math.radians(45)
     shade = np.sin(alt) * np.cos(slope) + np.cos(alt) * np.sin(slope) * np.cos(az - aspect)
-    shade = 0.35 + 0.65 * np.clip(shade, 0, 1)[..., None]
+    shade = 0.45 + 0.55 * np.clip(shade, 0, 1)[..., None]
 
-    def ramp(t, stops):
-        t = np.clip(t, 0, 1)
+    def ramp(v, stops):
+        v = np.clip(v, 0, 1)
         xs = np.linspace(0, 1, len(stops))
-        return np.stack([np.interp(t, xs, [c[i] for c in stops]) for i in range(3)], -1)
+        return np.stack([np.interp(v, xs, [c[i] for c in stops]) for i in range(3)], -1)
 
-    land = ramp(zr / max(float(zr.max()), 1.0), [(70, 130, 70), (160, 140, 90), (245, 245, 245)])
-    sea = ramp(-zr / max(-float(zr.min()), 1.0), [(150, 200, 230), (20, 60, 130)])
-    rgb = np.where((zr >= 0)[..., None], land, sea) * shade
+    def norm(v, m):
+        lo, hi = (float(v[m].min()), float(v[m].max())) if m.any() else (0.0, 1.0)
+        return (v - lo) / max(hi - lo, 1e-9)
+
+    land = ramp(norm(t, ~wet), [(232, 214, 172), (205, 180, 130), (170, 145, 105)])
+    sea = ramp(1 - norm(t, wet), [(175, 228, 232), (90, 185, 205), (30, 115, 160)])
+    rgb = np.where(wet[..., None], sea, land) * shade
     return np.clip(rgb, 0, 255).astype(np.uint8)
 
 
@@ -356,7 +497,7 @@ def run(place=None, miles=None, bbox=None, dem=None, name=None, settings=None,
     paths = write_models(T, dx, dy, s, outdir, name, log)
     png = os.path.join(outdir, f"{name}_preview.png")
     with open(png, "wb") as f:
-        f.write(png_bytes(preview_rgb(z, b)))
+        f.write(png_bytes(preview_rgb(T, info["water"], dx, dy)))
     paths.append(png)
     log("Saved in " + os.path.abspath(outdir))
     return paths, info
@@ -383,11 +524,24 @@ def main():
     ap.add_argument("--wall-mm", type=float, default=d.wall_mm, help=f"mold rim width (default {d.wall_mm:g})")
     ap.add_argument("--floor-mm", type=float, default=d.floor_mm, help=f"mold floor thickness (default {d.floor_mm:g})")
     ap.add_argument("--mode", choices=["positive", "mold", "both"], default=d.mode)
+    st = ap.add_argument_group("style")
+    st.add_argument("--style", choices=["stylized", "realistic"], default=d.style,
+                    help="stylized: smooth land and stepped water (default); realistic: true terrain")
+    st.add_argument("--smooth-mm", type=float, default=d.smooth_mm, help=f"land detail smoothing (default {d.smooth_mm:g})")
+    st.add_argument("--coast-smooth-mm", type=float, default=d.coast_smooth_mm, help=f"coastline smoothing (default {d.coast_smooth_mm:g})")
+    st.add_argument("--water-steps", type=int, default=d.water_steps, help=f"terraces below the waterline, 2 or more (default {d.water_steps})")
+    st.add_argument("--step-mm", type=float, default=d.step_mm, help=f"height of each terrace (default {d.step_mm:g})")
+    st.add_argument("--steps-follow", choices=["depth", "shore"], default=d.steps_follow,
+                    help="depth: terraces follow the sea floor (default); shore: bands parallel to the coast")
+    st.add_argument("--min-feature-mm", type=float, default=d.min_feature_mm,
+                    help=f"merge away islands, ponds and terrace patches narrower than this; 0 keeps all (default {d.min_feature_mm:g})")
     a = ap.parse_args()
 
     s = Settings(size_mm=a.size_mm, max_depth_mm=a.max_depth_mm, fit_depth=not a.no_fit,
                  base_mm=a.base_mm, land_exag=a.land_exag, sea_exag=a.sea_exag, res_mm=a.res_mm,
-                 wall_mm=a.wall_mm, floor_mm=a.floor_mm, mode=a.mode)
+                 wall_mm=a.wall_mm, floor_mm=a.floor_mm, mode=a.mode, style=a.style,
+                 smooth_mm=a.smooth_mm, coast_smooth_mm=a.coast_smooth_mm, water_steps=a.water_steps,
+                 step_mm=a.step_mm, steps_follow=a.steps_follow, min_feature_mm=a.min_feature_mm)
     if not (a.place or a.bbox or a.dem):
         ap.error("give --place, --bbox or --dem")
     try:

@@ -20,7 +20,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Topo Mold")
-        self.minsize(860, 660)
+        self.minsize(860, 600)
         self.q = queue.Queue()
         self.busy = False
         self.preview_img = None
@@ -41,6 +41,13 @@ class App(tk.Tk):
             wall_mm=tk.StringVar(value=f"{d.wall_mm:g}"),
             floor_mm=tk.StringVar(value=f"{d.floor_mm:g}"),
             mode=tk.StringVar(value=d.mode),
+            style=tk.StringVar(value=d.style),
+            smooth_mm=tk.StringVar(value=f"{d.smooth_mm:g}"),
+            coast_smooth_mm=tk.StringVar(value=f"{d.coast_smooth_mm:g}"),
+            water_steps=tk.StringVar(value=f"{d.water_steps}"),
+            step_mm=tk.StringVar(value=f"{d.step_mm:g}"),
+            steps_follow=tk.StringVar(value=d.steps_follow),
+            min_feature_mm=tk.StringVar(value=f"{d.min_feature_mm:g}"),
             outdir=tk.StringVar(value=os.path.join(HERE, "output")),
         )
         self._build()
@@ -90,29 +97,46 @@ class App(tk.Tk):
         b_dem.grid(row=5, column=3, sticky="w", pady=(6, 0))
         self.where_rows["dem"] = [e_dem, b_dem]
 
-        # piece
-        pf = ttk.LabelFrame(left, text="Piece", padding=8)
-        pf.grid(row=1, column=0, sticky="ew", pady=8)
-        r = 0
-        for key, lab in [("size_mm", "Size (mm, longest side)"), ("max_depth_mm", "Max cast depth (mm)"),
-                         ("base_mm", "Base under lowest point (mm)"),
-                         ("land_exag", "Land emphasis"), ("sea_exag", "Sea-floor emphasis")]:
-            ttk.Label(pf, text=lab).grid(row=r, column=0, sticky="w")
-            ttk.Entry(pf, textvariable=v[key], width=8).grid(row=r, column=1, sticky="w", pady=1)
-            r += 1
-        ttk.Checkbutton(pf, text="Fit relief to max depth", variable=v["fit_depth"]).grid(
+        # settings, in tabs
+        nb = ttk.Notebook(left)
+        nb.grid(row=1, column=0, sticky="ew", pady=8)
+
+        def tab(title):
+            f = ttk.Frame(nb, padding=8)
+            nb.add(f, text=title)
+            return f
+
+        def rows(parent, items, start=0):
+            for r, (key, lab) in enumerate(items, start=start):
+                ttk.Label(parent, text=lab).grid(row=r, column=0, sticky="w")
+                ttk.Entry(parent, textvariable=v[key], width=8).grid(row=r, column=1, sticky="w", pady=1)
+            return start + len(items)
+
+        def choice(parent, r, key, lab, values):
+            ttk.Label(parent, text=lab).grid(row=r, column=0, sticky="w")
+            ttk.Combobox(parent, textvariable=v[key], values=values, width=9,
+                         state="readonly").grid(row=r, column=1, sticky="w", pady=1)
+
+        pf = tab("Piece")
+        r = rows(pf, [("size_mm", "Size (mm, longest side)"), ("max_depth_mm", "Max cast depth (mm)"),
+                      ("base_mm", "Base under lowest point (mm)"), ("land_exag", "Land emphasis"),
+                      ("sea_exag", "Sea-floor emphasis (realistic)")])
+        ttk.Checkbutton(pf, text="Fit land relief to max depth", variable=v["fit_depth"]).grid(
             row=r, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
-        # output
-        of = ttk.LabelFrame(left, text="Output", padding=8)
-        of.grid(row=2, column=0, sticky="ew")
-        ttk.Label(of, text="Make").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(of, textvariable=v["mode"], values=["both", "positive", "mold"], width=9,
-                     state="readonly").grid(row=0, column=1, sticky="w", pady=1)
-        for i, (key, lab) in enumerate([("wall_mm", "Mold wall (mm)"), ("floor_mm", "Mold floor (mm)"),
-                                        ("res_mm", "Mesh spacing (mm)")], start=1):
-            ttk.Label(of, text=lab).grid(row=i, column=0, sticky="w")
-            ttk.Entry(of, textvariable=v[key], width=8).grid(row=i, column=1, sticky="w", pady=1)
+        sf = tab("Style")
+        choice(sf, 0, "style", "Style", ["stylized", "realistic"])
+        r = rows(sf, [("smooth_mm", "Land smoothing (mm)"), ("coast_smooth_mm", "Coast smoothing (mm)"),
+                      ("water_steps", "Water steps (2 or more)"), ("step_mm", "Step height (mm)")], start=1)
+        choice(sf, r, "steps_follow", "Steps follow", ["depth", "shore"])
+        rows(sf, [("min_feature_mm", "Smallest feature (mm)")], start=r + 1)
+        ttk.Label(sf, text="Smoothing, steps and smallest feature\napply to the stylized style.",
+                  foreground="gray").grid(row=r + 2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        of = tab("Mold & files")
+        choice(of, 0, "mode", "Make", ["both", "positive", "mold"])
+        rows(of, [("wall_mm", "Mold wall (mm)"), ("floor_mm", "Mold floor (mm)"),
+                  ("res_mm", "Mesh spacing (mm)")], start=1)
         ttk.Label(of, text="File name").grid(row=4, column=0, sticky="w")
         ttk.Entry(of, textvariable=v["name"], width=14).grid(row=4, column=1, sticky="w", pady=1)
         ttk.Label(of, text="(blank = from place)", foreground="gray").grid(row=5, column=1, sticky="w")
@@ -124,7 +148,7 @@ class App(tk.Tk):
 
         # buttons
         bf = ttk.Frame(left)
-        bf.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        bf.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         self.b_prev = ttk.Button(bf, text="Preview", command=self.preview)
         self.b_make = ttk.Button(bf, text="Make STL files", command=self.make)
         self.b_open = ttk.Button(bf, text="Open folder", command=self.open_folder)
@@ -135,7 +159,7 @@ class App(tk.Tk):
         self.pic = ttk.Label(right, text="Preview appears here", anchor="center",
                              relief="groove", padding=4)
         self.pic.grid(row=0, column=0, sticky="nsew")
-        self.log_box = tk.Text(right, height=10, wrap="word", state="disabled")
+        self.log_box = tk.Text(right, width=56, height=10, wrap="word", state="disabled")
         self.log_box.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
         right.columnconfigure(0, weight=1)
         right.rowconfigure(0, weight=3)
@@ -170,7 +194,11 @@ class App(tk.Tk):
             fit_depth=v["fit_depth"].get(), base_mm=self._num("base_mm", "Base"),
             land_exag=self._num("land_exag", "Land emphasis"), sea_exag=self._num("sea_exag", "Sea-floor emphasis"),
             res_mm=self._num("res_mm", "Mesh spacing"), wall_mm=self._num("wall_mm", "Mold wall"),
-            floor_mm=self._num("floor_mm", "Mold floor"), mode=v["mode"].get())
+            floor_mm=self._num("floor_mm", "Mold floor"), mode=v["mode"].get(), style=v["style"].get(),
+            smooth_mm=self._num("smooth_mm", "Land smoothing"),
+            coast_smooth_mm=self._num("coast_smooth_mm", "Coast smoothing"),
+            water_steps=self._num("water_steps", "Water steps"), step_mm=self._num("step_mm", "Step height"),
+            steps_follow=v["steps_follow"].get(), min_feature_mm=self._num("min_feature_mm", "Smallest feature"))
         s.check()
         where = v["where"].get()
         area = dict(place=None, miles=None, bbox=None, dem=None)
@@ -206,8 +234,8 @@ class App(tk.Tk):
     def _do_preview(self, s, area, log):
         b, dem, _ = tm.resolve_area(**area, log=log)
         z, b = tm.get_elevation(b, dem, os.path.join(HERE, "dem_cache"), log)
-        tm.build_heights(z, b, s, log)
-        self.q.put(("image", tm.png_bytes(tm.preview_rgb(z, b))))
+        T, dx, dy, info = tm.build_heights(z, b, s, log)
+        self.q.put(("image", tm.png_bytes(tm.preview_rgb(T, info["water"], dx, dy))))
 
     def _do_make(self, s, area, log):
         paths, _ = tm.run(**area, name=self.v["name"].get().strip() or None, settings=s,
