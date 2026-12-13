@@ -1,0 +1,10 @@
+# Downloaded elevation data and generated meshes
+*_dem.tif
+*.tif
+*.stl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
