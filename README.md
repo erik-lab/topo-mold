@@ -8,6 +8,8 @@ The default **stylized** look is made for clear-resin water. The land is smoothe
 
 Elevation data comes from NOAA NCEI's merged land and sea-floor mosaic, with no account or API key needed. Place names are looked up on OpenStreetMap. You can also use a bounding box, or your own GeoTIFF (GEBCO, CUDEM, USGS 3DEP, ...).
 
+For how it works, the Python API, and notes on building it into a web app, see [docs/](docs/README.md).
+
 ## Install
 
 ```bash
