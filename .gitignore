@@ -1,5 +1,6 @@
-# Downloaded elevation data and generated meshes
-*_dem.tif
+# Downloaded elevation data and generated files
+dem_cache/
+output/
 *.tif
 *.stl
 
